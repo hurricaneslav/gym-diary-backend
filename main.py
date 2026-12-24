@@ -398,6 +398,16 @@ def init_db():
         # Длительность тренировки в секундах (NULL — не записана): с таймера в форме или вручную
         if "duration_sec" not in cols:
             conn.execute("ALTER TABLE workouts ADD COLUMN duration_sec INTEGER")
+        # client_id — защита от дублей при повторном «Сохранить» (NULL у старых записей)
+        for table in ("workouts", "measurements", "templates"):
+            have = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            if "client_id" not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN client_id TEXT")
+            try:
+                conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_client "
+                             f"ON {table}(profile_id, client_id) WHERE client_id IS NOT NULL")
+            except sqlite3.Error:
+                pass
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(measurements)").fetchall()]
         if "profile_id" not in cols:
             conn.execute("ALTER TABLE measurements ADD COLUMN profile_id INTEGER")
@@ -1243,12 +1253,15 @@ class WorkoutIn(BaseModel):
     date:      str
     exercises: list
     duration_sec: Optional[int] = None   # длительность тренировки, сек; не передано — не менять
+    client_id:  Optional[str] = None   # id записи, придуманный телефоном: повторное сохранение не плодит дубль
+    profile_id: Optional[int] = None   # в какой профиль писать (досылка без связи); не передан — активный
 
 class MeasurementIn(BaseModel):
     id:   int
     name: str
     date: str
     data: dict = {}
+    client_id: Optional[str] = None
 
 class WeighInIn(BaseModel):
     date:       str
@@ -1259,6 +1272,7 @@ class TemplateIn(BaseModel):
     id:        int
     name:      str
     exercises: list   # [{name: str, sets_count: int, bilateral: bool}, ...]
+    client_id: Optional[str] = None
 
 class ProfileCreateIn(BaseModel):
     name: str
@@ -1381,37 +1395,68 @@ def list_workouts(x_init_data: str = Header(...)):
              "duration_sec":_row_dur(r)} for r in rows]
 
 
+def _clean_client_id(cid):
+    if cid is None:
+        return None
+    if not (0 < len(cid) <= 64):
+        raise HTTPException(400, "Недопустимый идентификатор записи")
+    return cid
+
+
+def _id_by_client_id(conn, table, pid, cid):
+    """table — только константы из кода, не пользовательский ввод."""
+    if not cid:
+        return None
+    row = conn.execute(f"SELECT id FROM {table} WHERE profile_id=? AND client_id=?", (pid, cid)).fetchone()
+    return row["id"] if row else None
+
+
 @app.post("/workouts")
 def save_workout(w: WorkoutIn, x_init_data: str = Header(...)):
     _check_date(w.date); _check_title(w.name); _check_exercises(w.exercises); _check_duration(w.duration_sec)
+    cid = _clean_client_id(w.client_id)
     uid = get_user_id(x_init_data)
     with get_db() as conn:
         pid = get_active_profile_id(conn, uid)
-        if w.id != -1:
-            existing = conn.execute(
-                "SELECT id FROM workouts WHERE profile_id=? AND id=?", (pid, w.id)
-            ).fetchone()
-        else:
-            existing = None
+        if w.profile_id is not None and w.profile_id != pid:
+            own = conn.execute("SELECT id FROM profiles WHERE id=? AND owner_id=?", (w.profile_id, uid)).fetchone()
+            if not own:
+                raise HTTPException(404, "Профиль не найден")
+            pid = w.profile_id
 
         # «поле не передано» (старый фронтенд) ≠ «передано null»: в первом случае длительность не трогаем
         fields_set = getattr(w, "model_fields_set", None)
         if fields_set is None:
             fields_set = getattr(w, "__fields_set__", set())
-        if existing:
+        exercises = json.dumps(w.exercises, ensure_ascii=False)
+
+        def update(row_id):
             conn.execute(
                 "UPDATE workouts SET name=?, date=?, exercises=? WHERE profile_id=? AND id=?",
-                (w.name, w.date, json.dumps(w.exercises, ensure_ascii=False), pid, w.id)
+                (w.name, w.date, exercises, pid, row_id)
             )
             if "duration_sec" in fields_set:
-                conn.execute("UPDATE workouts SET duration_sec=? WHERE profile_id=? AND id=?", (w.duration_sec, pid, w.id))
-            return {"ok": True, "id": w.id}
-        else:
+                conn.execute("UPDATE workouts SET duration_sec=? WHERE profile_id=? AND id=?", (w.duration_sec, pid, row_id))
+            return {"ok": True, "id": row_id}
+
+        if w.id != -1:
+            existing = conn.execute("SELECT id FROM workouts WHERE profile_id=? AND id=?", (pid, w.id)).fetchone()
+            if existing:
+                return update(w.id)
+        same = _id_by_client_id(conn, "workouts", pid, cid)
+        if same is not None:
+            return update(same)
+        try:
             cur = conn.execute(
-                "INSERT INTO workouts (user_id, profile_id, name, date, exercises, duration_sec) VALUES (?,?,?,?,?,?)",
-                (uid, pid, w.name, w.date, json.dumps(w.exercises, ensure_ascii=False), w.duration_sec)
+                "INSERT INTO workouts (user_id, profile_id, name, date, exercises, duration_sec, client_id) VALUES (?,?,?,?,?,?,?)",
+                (uid, pid, w.name, w.date, exercises, w.duration_sec, cid)
             )
-            return {"ok": True, "id": cur.lastrowid}
+        except sqlite3.IntegrityError:
+            same = _id_by_client_id(conn, "workouts", pid, cid)
+            if same is None:
+                raise
+            return update(same)
+        return {"ok": True, "id": cur.lastrowid}
 
 
 @app.delete("/workouts/{workout_id}")
@@ -1449,16 +1494,17 @@ def save_template(t: TemplateIn, x_init_data: str = Header(...)):
         else:
             existing = None
 
-        if existing:
+        row_id = t.id if existing else _id_by_client_id(conn, "templates", pid, _clean_client_id(t.client_id))
+        if row_id is not None:
             conn.execute(
                 "UPDATE templates SET name=?, exercises=? WHERE profile_id=? AND id=?",
-                (t.name, json.dumps(t.exercises, ensure_ascii=False), pid, t.id)
+                (t.name, json.dumps(t.exercises, ensure_ascii=False), pid, row_id)
             )
-            return {"ok": True, "id": t.id}
+            return {"ok": True, "id": row_id}
         else:
             cur = conn.execute(
-                "INSERT INTO templates (user_id, profile_id, name, exercises) VALUES (?,?,?,?)",
-                (uid, pid, t.name, json.dumps(t.exercises, ensure_ascii=False))
+                "INSERT INTO templates (user_id, profile_id, name, exercises, client_id) VALUES (?,?,?,?,?)",
+                (uid, pid, t.name, json.dumps(t.exercises, ensure_ascii=False), _clean_client_id(t.client_id))
             )
             return {"ok": True, "id": cur.lastrowid}
 
@@ -1513,16 +1559,17 @@ def save_measurement(m: MeasurementIn, x_init_data: str = Header(...)):
             else:
                 data.pop("custom")
         data_json = json.dumps(data, ensure_ascii=False)
-        if existing:
+        row_id = m.id if existing else _id_by_client_id(conn, "measurements", pid, _clean_client_id(m.client_id))
+        if row_id is not None:
             conn.execute(
                 "UPDATE measurements SET name=?, date=?, data=? WHERE profile_id=? AND id=?",
-                (m.name, m.date, data_json, pid, m.id)
+                (m.name, m.date, data_json, pid, row_id)
             )
-            return {"ok": True, "id": m.id}
+            return {"ok": True, "id": row_id}
         else:
             cur = conn.execute(
-                "INSERT INTO measurements (user_id, profile_id, name, date, data) VALUES (?,?,?,?,?)",
-                (uid, pid, m.name, m.date, data_json)
+                "INSERT INTO measurements (user_id, profile_id, name, date, data, client_id) VALUES (?,?,?,?,?,?)",
+                (uid, pid, m.name, m.date, data_json, _clean_client_id(m.client_id))
             )
             return {"ok": True, "id": cur.lastrowid}
 
@@ -1904,6 +1951,85 @@ def rename_exercise_note(body: ExerciseNoteRenameIn, x_init_data: str = Header(.
         except sqlite3.IntegrityError:
             pass
     return {"ok": True}
+
+
+def _renamed_exercises(raw, old_lc, new_name):
+    """JSON списка упражнений с заменённым названием; None — менять нечего."""
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(items, list):
+        return None
+    changed = False
+    for e in items:
+        if isinstance(e, dict) and str(e.get("name") or "").strip().lower() == old_lc and e.get("name") != new_name:
+            e["name"] = new_name
+            changed = True
+    return json.dumps(items, ensure_ascii=False) if changed else None
+
+
+@app.post("/exercises/rename")
+def rename_exercise(body: ExerciseNoteRenameIn, x_init_data: str = Header(...)):
+    """Переименование (и объединение) упражнения одной операцией: тренировки, шаблоны,
+    описание, прогрессии и закреплённые рекорды активного профиля. Либо всё, либо ничего."""
+    uid = get_user_id(x_init_data)
+    new_name = body.new_name.strip()
+    old_lc = body.old_name.strip().lower()
+    new_lc = new_name.lower()
+    if not old_lc or not new_lc:
+        raise HTTPException(400, "Пустое название упражнения")
+    _check_title(new_name)
+    counts = {}
+    with get_db() as conn:
+        pid = get_active_profile_id(conn, uid)
+        for table in ("workouts", "templates"):
+            counts[table] = 0
+            for r in conn.execute(f"SELECT id, exercises FROM {table} WHERE profile_id=?", (pid,)).fetchall():
+                changed = _renamed_exercises(r["exercises"], old_lc, new_name)
+                if changed is not None:
+                    conn.execute(f"UPDATE {table} SET exercises=? WHERE id=?", (changed, r["id"]))
+                    counts[table] += 1
+
+        def note_of(name_lc):
+            row = conn.execute("SELECT note FROM exercise_notes WHERE profile_id=? AND name_lc=?", (pid, name_lc)).fetchone()
+            return row["note"] if row else ""
+
+        note = note_of(new_lc)
+        if old_lc != new_lc:
+            old_note = note_of(old_lc)
+            if old_note:
+                # при объединении сохраняем оба описания: сначала то, что уже было под новым именем
+                if not note:
+                    note = old_note
+                elif old_note not in note:
+                    note = note + "\n\n" + old_note
+                conn.execute("INSERT OR REPLACE INTO exercise_notes (profile_id, name_lc, note) VALUES (?,?,?)", (pid, new_lc, note))
+            conn.execute("DELETE FROM exercise_notes WHERE profile_id=? AND name_lc=?", (pid, old_lc))
+
+        try:
+            conn.execute(
+                "UPDATE progressions SET exercise_name=?, exercise_name_lc=? WHERE profile_id=? AND exercise_name_lc=?",
+                (new_name, new_lc, pid, old_lc)
+            )
+        except sqlite3.IntegrityError:
+            pass   # под новым именем уже есть своя активная прогрессия — старую не трогаем
+
+        pins = None
+        row = conn.execute("SELECT stats_pins FROM profiles WHERE id=?", (pid,)).fetchone()
+        stored = _json_or_none(row["stats_pins"]) if row else None
+        if isinstance(stored, list):
+            seen, pins = set(), []
+            for x in stored:
+                if isinstance(x, str) and x.strip().lower() == old_lc:
+                    x = new_name
+                key = x.strip().lower() if isinstance(x, str) else None
+                if key is not None and key in seen:
+                    x = None
+                seen.add(key)
+                pins.append(x)
+            conn.execute("UPDATE profiles SET stats_pins=? WHERE id=?", (json.dumps(pins, ensure_ascii=False), pid))
+    return {"ok": True, "note": note, "pins": pins, **counts}
 
 
 # ── Внешность персонажа и рекорды: валидация и чтение ─────────────────────────

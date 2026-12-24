@@ -1,4 +1,5 @@
-fastapi==0.115.0
-uvicorn==0.30.6
-pydantic==2.9.0
-python-multipart
+fastapi==0.168.4
+starlette==1.11.2
+uvicorn==0.58.0
+pydantic==2.14.4
+python-multipart==0.0.37

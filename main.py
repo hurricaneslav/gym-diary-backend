@@ -28,6 +28,8 @@ app = FastAPI()
 # Middleware добавлен ПЕРВЫМ, т.е. стоит внутри CORS и gzip — ответ-повтор
 # получает те же CORS-заголовки. Без заголовка (старый фронтенд) — всё как раньше.
 import asyncio
+import threading
+import traceback
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response as _PlainResponse, JSONResponse as _JSONResponse
 
@@ -96,6 +98,41 @@ async def _idempotency_middleware(request, call_next):
 # По умолчанию — как раньше (любой источник; авторизация идёт заголовком, не cookie,
 # поэтому это не дыра). Чтобы ограничить, задай в Railway → Variables
 # CORS_ORIGINS=https://твой-ник.github.io (несколько — через запятую).
+_error_sent = {}   # подпись ошибки -> когда сообщали (не чаще раза в час)
+
+
+def _report_problem(title: str, detail: str = "") -> None:
+    """Сообщение о сбое в Telegram (в тот же чат, куда идут бэкапы). Никогда не бросает."""
+    try:
+        if not (BOT_TOKEN and BACKUP_CHAT_ID):
+            return
+        for secret in (BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, ADMIN_PASSWORD):
+            if secret:
+                detail = detail.replace(secret, "***")
+        now = time.time()
+        signature = title + detail[:80]
+        if now - _error_sent.get(signature, 0) < 3600 or len([t for t in _error_sent.values() if now - t < 3600]) >= 10:
+            return
+        _error_sent[signature] = now
+        text = f"⚠️ {title}\n{detail[:600]}"
+        threading.Thread(target=_send_telegram_message, args=(BACKUP_CHAT_ID, text), daemon=True).start()
+    except Exception:
+        pass
+
+
+@app.middleware("http")
+async def _errors_middleware(request, call_next):
+    try:
+        return await call_next(request)
+    except Exception as e:
+        traceback.print_exc()
+        path = request.url.path
+        if path.startswith("/telegram/webhook/"):
+            path = "/telegram/webhook/…"
+        _report_problem("Ошибка сервера", f"{request.method} {path}\n{type(e).__name__}: {e}")
+        return _JSONResponse({"detail": "Внутренняя ошибка сервера"}, status_code=500)
+
+
 _cors_origins = [o.strip().rstrip("/") for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
@@ -695,6 +732,7 @@ def maybe_backup_async() -> None:
             do_backup_to_telegram()
         except Exception as e:
             print(f"⚠️ Автобэкап не удался: {e}")
+            _report_problem("Автобэкап не удался", str(e))
         finally:
             _backup_lock.release()
 
@@ -2167,6 +2205,11 @@ def delete_profile(profile_id: int, x_init_data: str = Header(...)):
         if count <= 1:
             raise HTTPException(400, "Нельзя удалить последний профиль")
 
+        # ВАЖНО: сначала убеждаемся, что профиль принадлежит тому, кто удаляет, —
+        # иначе по номеру можно было бы стереть данные чужого профиля
+        if not conn.execute("SELECT 1 FROM profiles WHERE id=? AND owner_id=?", (profile_id, uid)).fetchone():
+            raise HTTPException(404, "Профиль не найден")
+
         conn.execute("DELETE FROM workouts WHERE profile_id=?", (profile_id,))
         conn.execute("DELETE FROM measurements WHERE profile_id=?", (profile_id,))
         _ensure_weigh_ins(conn)
@@ -2174,6 +2217,10 @@ def delete_profile(profile_id: int, x_init_data: str = Header(...)):
         conn.execute("DELETE FROM measure_layouts WHERE profile_id=?", (profile_id,))
         conn.execute("DELETE FROM custom_fields WHERE profile_id=?", (profile_id,))
         conn.execute("DELETE FROM templates WHERE profile_id=?", (profile_id,))
+        conn.execute("DELETE FROM exercise_notes WHERE profile_id=?", (profile_id,))
+        conn.execute("DELETE FROM progression_sessions WHERE progression_id IN "
+                     "(SELECT id FROM progressions WHERE profile_id=?)", (profile_id,))
+        conn.execute("DELETE FROM progressions WHERE profile_id=?", (profile_id,))
         conn.execute("DELETE FROM profiles WHERE id=? AND owner_id=?", (profile_id, uid))
 
         active = conn.execute("SELECT active_profile_id FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -2427,7 +2474,7 @@ def _send_telegram_message(chat_id, text: str, reply_markup: dict = None) -> Non
     if reply_markup:
         payload["reply_markup"] = reply_markup
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        f"{TELEGRAM_API_BASE}/bot{BOT_TOKEN}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -2463,7 +2510,7 @@ async def telegram_webhook(secret: str, request: Request):
             webapp_url = f"{webapp_url}{sep}invite={invite_payload}"
             reply_text = "Тебя пригласили в дневник тренировок! Нажми кнопку — и вы автоматически станете друзьями 👇"
         reply_markup = {"inline_keyboard": [[{"text": "💪 Открыть дневник", "web_app": {"url": webapp_url}}]]}
-        _send_telegram_message(chat_id, reply_text, reply_markup)
+        await run_in_threadpool(_send_telegram_message, chat_id, reply_text, reply_markup)
 
     # Telegram ждёт быстрый 200 OK на любое обновление, иначе будет повторять
     # доставку — отвечаем ok даже на сообщения, которые не /start.
@@ -2476,14 +2523,18 @@ def _register_telegram_webhook():
         return  # не всё настроено — тихо пропускаем, вебхук можно включить и вручную (см. деплой)
     url = f"{PUBLIC_URL}/telegram/webhook/{TELEGRAM_WEBHOOK_SECRET}"
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook?url={urllib.parse.quote(url, safe='')}",
+        f"{TELEGRAM_API_BASE}/bot{BOT_TOKEN}/setWebhook?url={urllib.parse.quote(url, safe='')}",
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            resp.read()
-    except Exception:
-        pass  # не мешаем запуску бэкенда, если Telegram недоступен в момент старта
+    def register():
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+        except Exception:
+            pass  # Telegram недоступен в момент старта — вебхук остаётся прежним
+
+    # в фоне: сервер начинает отвечать сразу, не дожидаясь Telegram
+    threading.Thread(target=register, daemon=True).start()
 
 
 def _profile_export_data(profile_id: int, uid: str):
@@ -4855,6 +4906,58 @@ def admin_db_upload_form(_: bool = Depends(verify_admin)):
     return admin_page("Загрузить базу", body)
 
 
+_KEEP_DB_COPIES = 3
+
+
+def _replace_database(content: bytes) -> str:
+    """Проверяет присланную базу во временном файле и только потом заменяет рабочую.
+    ValueError — файл не годится (рабочая база не тронута). Возвращает путь копии старой базы."""
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    fd, tmp = tempfile.mkstemp(prefix="upload-", suffix=".db", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        try:
+            src = sqlite3.connect(tmp)
+            try:
+                if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("Файл базы повреждён.")
+                tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            finally:
+                src.close()
+        except sqlite3.DatabaseError:
+            raise ValueError("Файл базы повреждён или загружен не целиком.")
+        if "workouts" not in tables:
+            raise ValueError("Это не база дневника: в ней нет таблицы тренировок.")
+
+        backup_path = f"{DB_PATH}.bak-{int(time.time())}"
+        if os.path.exists(DB_PATH):
+            try:
+                _make_db_snapshot(backup_path)
+            except sqlite3.DatabaseError:        # рабочая база сама повреждена — сохраняем как есть
+                shutil.copy(DB_PATH, backup_path)
+        src, dst = sqlite3.connect(tmp), sqlite3.connect(DB_PATH, timeout=15)
+        try:
+            src.backup(dst)                      # одна транзакция: либо вся новая база, либо старая
+        except sqlite3.DatabaseError:
+            os.replace(tmp, DB_PATH)             # рабочую базу открыть нельзя — подменяем файл целиком
+        finally:
+            src.close()
+            dst.close()
+
+        prefix = os.path.basename(DB_PATH) + ".bak-"
+        copies = sorted((n for n in os.listdir(folder) if n.startswith(prefix)), reverse=True)
+        for name in copies[_KEEP_DB_COPIES:]:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+        return backup_path
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 @app.post("/admin/db/upload", response_class=HTMLResponse, include_in_schema=False)
 async def admin_db_upload_submit(file: UploadFile = File(...), _: bool = Depends(verify_admin)):
     content = await file.read()
@@ -4865,15 +4968,19 @@ async def admin_db_upload_submit(file: UploadFile = File(...), _: bool = Depends
             '<a class="btn ghost" href="/admin/db/upload">Назад</a>',
         )
 
-    backup_path = f"{DB_PATH}.bak-{int(time.time())}"
-    if os.path.exists(DB_PATH):
-        shutil.copy(DB_PATH, backup_path)
-    with open(DB_PATH, "wb") as f:
-        f.write(content)
+    try:
+        backup_path = await run_in_threadpool(_replace_database, content)
+    except ValueError as e:
+        return admin_page(
+            "Загрузить базу",
+            f'<div class="err">{html.escape(str(e))} Текущая база не изменена.</div>'
+            '<a class="btn ghost" href="/admin/db/upload">Назад</a>',
+        )
     try:
         init_db()   # догоняем схему: загруженная база могла быть сделана более старой версией
     except Exception as e:
         print(f"⚠️ Миграции после замены базы: {e}")
+        _report_problem("Миграции после замены базы не прошли", str(e))
 
     body = (
         f'<div class="ok">База заменена. Резервная копия старой версии: {html.escape(backup_path)}</div>'

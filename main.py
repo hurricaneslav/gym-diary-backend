@@ -28,6 +28,7 @@ app = FastAPI()
 # Middleware добавлен ПЕРВЫМ, т.е. стоит внутри CORS и gzip — ответ-повтор
 # получает те же CORS-заголовки. Без заголовка (старый фронтенд) — всё как раньше.
 import asyncio
+import hashlib
 import threading
 import traceback
 from starlette.concurrency import run_in_threadpool
@@ -4987,3 +4988,30 @@ async def admin_db_upload_submit(file: UploadFile = File(...), _: bool = Depends
         '<a class="btn" href="/admin">К дашборду</a>'
     )
     return admin_page("Готово", body)
+
+
+# ── Всё для открытия приложения одним запросом ───────────────────────────────
+
+@app.get("/bootstrap")
+def bootstrap(have: str = "", x_init_data: str = Header(...)):
+    """Заменяет 11 запросов при открытии. История тренировок — самая тяжёлая часть:
+    клиент присылает в have отпечаток той, что у него сохранена, и если история не
+    изменилась, вместо неё приходит null. Отпечаток считается по самим данным, поэтому
+    любые изменения (в том числе из админки) замечаются сами."""
+    workouts = list_workouts(x_init_data)
+    rev = hashlib.sha256(json.dumps(workouts, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:20]
+    premium = get_my_premium(x_init_data)
+    return {
+        "workouts": None if have == rev else workouts,
+        "workouts_rev": rev,
+        "measurements": list_measurements(x_init_data),
+        "profiles": list_profiles(x_init_data),
+        "friends": list_friends(x_init_data),
+        "templates": list_templates(x_init_data),
+        "weigh_ins": list_weigh_ins(x_init_data),
+        "measure_layout": get_measure_layout(x_init_data),
+        "custom_fields": get_custom_fields(x_init_data),
+        "badge": community_badge(x_init_data),
+        "premium": premium,
+        "progressions": list_progressions(x_init_data) if premium.get("is_premium") else [],
+    }
